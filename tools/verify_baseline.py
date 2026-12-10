@@ -31,6 +31,13 @@ VOLUMES = 8
 REPETITIONS = 3
 WARMUP = 1
 EXTENT_SIZE = 16 << 10
+# Write-request budgets for the measured handoff (default 64 KiB window, writer
+# accepts every full request). Counts happen at the boundary each operation
+# calls: the archive writer for pack, and the recovery file handles for extract.
+PACK_REQUEST_LIMIT = 33
+DENSE_EXTRACT_LIMIT = 32
+LONG_EXTRACT_LIMIT = 64
+DENSE_STARTS = (5, 16389, 32773, 49157)
 PYTHON = sys.executable or shutil.which('python3') or '/usr/local/bin/python3'
 TEST_COMMAND = [PYTHON, '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-v']
 BUILD_COMMAND = [PYTHON, '-B', '-c',
@@ -56,12 +63,20 @@ def fixtures(root):
             directory.mkdir()
             rng = random.Random(SEED + worker * VOLUMES + volume)
             entries = [dict(type='dir', path='d'), dict(type='dir', path='d/sub')]
-            wide = volume % 2 == 1
-            stride = (8 << 20) if wide else EXTENT_SIZE + 13
-            size = (32 << 20) if wide else stride * 4
+            long_hole = volume % 2 == 1
+            if long_hole:
+                # Odd-numbered long-hole samples keep the baseline layout.
+                stride, size = 8 << 20, 32 << 20
+                starts = [5 + stride * j for j in range(4)]
+            else:
+                # Even-numbered dense samples: back-to-back 16 KiB segments at
+                # the fixed zero-based starts, preserving paths and payloads.
+                stride, size = EXTENT_SIZE, DENSE_STARTS[-1] + EXTENT_SIZE
+                starts = list(DENSE_STARTS)
+            check(starts == [5 + stride * j for j in range(4)], 'dense start table')
             for index in range(16):
                 entries.append(dict(type='file', path=f'd/sub/f{index:02}', size=size,
-                                    extents=[[5 + stride * j, EXTENT_SIZE] for j in range(4)]))
+                                    extents=[[start, EXTENT_SIZE] for start in starts]))
             for index in range(4):
                 entries.append(dict(type='link', path=f'd/sub/l{index:02}', target=f'd/sub/f{index:02}'))
             manifest = canonical(entries)
@@ -80,6 +95,144 @@ class ChunkReader:
 
     def read(self, size):
         return self.stream.read(min(size, self.rng.randint(4096, 65536)))
+
+
+class CountingHandle:
+    """Proxy counting application requests at the file-interface boundary.
+
+    It never merges anything itself: each application ``write`` call is one
+    counted request with its exact byte count, so the operation under test is
+    measured without any help from the fixture.
+    """
+
+    def __init__(self, handle):
+        self.handle = handle
+        self.requests = []
+        self._pos = 0
+
+    def seek(self, pos, whence=0):
+        self._pos = self.handle.seek(pos, whence)
+        return self._pos
+
+    def write(self, block):
+        count = self.handle.write(block)
+        check(isinstance(count, int) and 0 < count <= len(block), 'invalid write progress')
+        self.requests.append(count)
+        self._pos += count
+        return count
+
+    def truncate(self, size=None):
+        return self.handle.truncate(size)
+
+    def flush(self):
+        return self.handle.flush()
+
+    def fsync(self):
+        return os.fsync(self.handle.fileno())
+
+    def fileno(self):
+        return self.handle.fileno()
+
+    def close(self):
+        return self.handle.close()
+
+    def read(self, n=-1):
+        return self.handle.read(n)
+
+    @property
+    def closed(self):
+        return self.handle.closed
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def instrumented_round(package, inputs, root):
+    """Pack and extract every volume via ``package`` using one shared counter.
+
+    Returns per-volume (pack_requests, extract_requests, max_request_bytes).
+    """
+    from pathlib import Path as _Path
+    original_open = _Path.open
+    counters = {}
+
+    def patched_open(self, mode='r', *args, **kwargs):
+        handle = original_open(self, mode, *args, **kwargs)
+        if mode in ('xb', 'x+b'):
+            counter = CountingHandle(handle)
+            counters[str(self)] = counter
+            return counter
+        return handle
+
+    results = []
+    check(package.publish is not None, 'instrumented package lacks publish module')
+    _Path.open = patched_open
+    try:
+        for volume in range(VOLUMES):
+            fixture = inputs / f'0-{volume}'
+            work = root / str(volume)
+            work.mkdir()
+            counters.clear()
+            rng = random.Random(SEED + volume)
+            with (fixture / 'manifest').open('rb') as manifest, (fixture / 'payload').open('rb') as payload:
+                package.pack(manifest, ChunkReader(payload, rng), work / 'volume')
+            archive_counter = next(iter(counters.values()))
+            pack_requests = len(archive_counter.requests)
+            counters.clear()
+            rng = random.Random(SEED + volume + 999)
+            with (work / 'volume').open('rb') as archive:
+                package.extract(ChunkReader(archive, rng), work / 'tree')
+            extract_requests = sum(len(counter.requests) for counter in counters.values())
+            largest = max([archive_counter.requests] +
+                          [counter.requests for counter in counters.values()])
+            results.append((pack_requests, extract_requests, max(largest)))
+    finally:
+        _Path.open = original_open
+    return results
+
+
+def write_request_comparison(inputs, root, evidence):
+    """Frozen and optimized code under identical instrumentation and limits."""
+    import frozen
+    import sparse_extent_archive as optimized
+
+    root.mkdir(parents=True, exist_ok=True)
+    frozen_dir, optimized_dir = root / 'frozen', root / 'optimized'
+    frozen_dir.mkdir()
+    optimized_dir.mkdir()
+    frozen_results = instrumented_round(frozen, inputs, frozen_dir)
+    optimized_results = instrumented_round(optimized, inputs, optimized_dir)
+
+    def maxima(results):
+        dense = [item for index, item in enumerate(results) if index % 2 == 0]
+        long = [item for index, item in enumerate(results) if index % 2 == 1]
+        return dict(
+            pack=max(item[0] for item in results),
+            dense_extract=max(item[1] for item in dense),
+            long_extract=max(item[1] for item in long),
+            largest_request=max(item[2] for item in results))
+
+    frozen_max, optimized_max = maxima(frozen_results), maxima(optimized_results)
+    evidence['write_requests'] = dict(
+        frozen=frozen_max, optimized=optimized_max,
+        per_volume_frozen=frozen_results, per_volume_optimized=optimized_results,
+        limits=dict(pack=PACK_REQUEST_LIMIT, dense_extract=DENSE_EXTRACT_LIMIT,
+                    long_extract=LONG_EXTRACT_LIMIT, max_request_bytes=64 << 10))
+    check(frozen_max['pack'] > PACK_REQUEST_LIMIT
+          and frozen_max['dense_extract'] == 64 and frozen_max['long_extract'] == 64,
+          'frozen baseline counts changed')
+    check(optimized_max['pack'] <= PACK_REQUEST_LIMIT, 'pack write-request budget exceeded')
+    check(optimized_max['dense_extract'] <= DENSE_EXTRACT_LIMIT,
+          'dense extract write-request budget exceeded')
+    check(optimized_max['long_extract'] <= LONG_EXTRACT_LIMIT,
+          'long-hole extract write-request budget exceeded')
+    check(optimized_max['largest_request'] <= 64 << 10, 'write request exceeds 64 KiB')
+    check(optimized_max['pack'] < frozen_max['pack']
+          and optimized_max['dense_extract'] < frozen_max['dense_extract'],
+          'optimization did not reduce write requests')
 
 
 def worker(work, inputs, number, gate, ready):
@@ -134,15 +287,36 @@ def review_volume(path, fixture, summary):
             check(len(segments) == len(expected['extents']), 'extent count mismatch')
             if size == 32 << 20:
                 check(info.st_blocks * 512 < size, 'long-hole file is not sparse')
+            spans = [(actual, actual + len(block), block) for actual, block in segments]
+
+            def expected_byte(at):
+                # Declared data (including explicitly stored zeroes) wins; a
+                # position outside every extent is a hole and reads back zero.
+                for start, end, block in spans:
+                    if start <= at < end:
+                        return block[at - start]
+                return 0
+
             with node.open('rb') as stream:
                 for (offset, length), (actual, block) in zip(expected['extents'], segments):
                     extents += 1
-                    check(offset == actual and block == payload[position:position + length], 'reference extent mismatch')
-                    stream.seek(offset - 1)
-                    check(stream.read(length + 2) == b'\0' + block + b'\0', 'disk extent mismatch')
+                    check(offset == actual and block == payload[position:position + length],
+                          'reference extent mismatch')
+                    stream.seek(offset)
+                    check(stream.read(length) == block, 'disk extent mismatch')
+                    if offset > 0:
+                        stream.seek(offset - 1)
+                        check(stream.read(1) == bytes([expected_byte(offset - 1)]),
+                              'preceding byte mismatch')
+                    end = offset + length
+                    if end < size:
+                        stream.seek(end)
+                        check(stream.read(1) == bytes([expected_byte(end)]),
+                              'following byte mismatch')
                     position += length
-                stream.seek(-1, 2)
-                check(stream.read(1) == b'\0', 'tail hole mismatch')
+                if size > 0:
+                    stream.seek(size - 1)
+                    check(stream.read(1) == bytes([expected_byte(size - 1)]), 'tail byte mismatch')
     check(position == len(payload) and summary == dict(sha256=digest, entries=len(entries), files=files,
           logical_bytes=logical, payload_bytes=position, extents=extents), 'independent counts mismatch')
 
@@ -308,6 +482,7 @@ def main():
             throughput = statistics.median(item['archives_per_second'] for item in measured)
             rss = max(worker_info['rss_kib'] for item in measured for worker_info in item['workers'])
             check(all(math.isfinite(value) and value > 0 for value in (throughput, rss)), 'invalid measurements')
+            write_request_comparison(inputs, root / 'write-audit', evidence)
         check(time.monotonic() < deadline, 'global deadline')
         report = dict(kind='systems-baseline-v1',
                       workload=dict(records=WORKERS * VOLUMES, concurrency=WORKERS, warmup=WARMUP,
@@ -315,12 +490,15 @@ def main():
                                     volume_sha256=per_volume, files_per_volume=16, links_per_volume=4,
                                     extents_per_file=4, extent_bytes=EXTENT_SIZE,
                                     payload_bytes_per_volume=16 * 4 * EXTENT_SIZE,
-                                    long_hole_file_bytes=32 << 20),
+                                    long_hole_file_bytes=32 << 20,
+                                    dense_file_bytes=DENSE_STARTS[-1] + EXTENT_SIZE,
+                                    dense_starts=list(DENSE_STARTS)),
                       checks=[dict(name=name, passed=True) for name in (
                           'codec build, golden bytes, and reference decoding',
-                          'two simultaneous independent workers and independently verified trees',
+                          'two simultaneous workers and independently verified trees',
                           'malformed bytes, resource limits, blocked EOF and destination contention',
-                          'SIGKILL before archive and tree publication, preservation and CLI restart')],
+                          'SIGKILL before archive and tree publication, preservation and CLI restart',
+                          'frozen vs optimized write requests under identical instrumentation and budgets')],
                       measurements=[dict(name='throughput', value=throughput, unit='archives/s'),
                                     dict(name='peak_rss', value=rss, unit='KiB')],
                       rss_scope='maximum lifetime ru_maxrss from wait4 over six measured worker PIDs; '

@@ -89,12 +89,24 @@ def pack(manifest, payload, output, limits=Limits(), *, deadline=None, before_pu
 
 
 class TreeSink:
-    """The root is newly created under a private 0700 directory; no symlinks are made."""
-    def __init__(self, root):
+    """The root is newly created under a private 0700 directory; no symlinks are made.
+
+    Adjacent declared data is coalesced in one private in-memory buffer (under
+    two windows, i.e. less than 128 KiB) and written in requests no larger than
+    the window. A logical hole always forces a flush first, so no byte outside
+    a declared extent is ever written; explicitly stored zeroes are data and
+    pass through like any other byte.
+    """
+
+    def __init__(self, root, window=64 << 10):
         self.root = root
+        self.window = window
         self.handle = None
         self.files = {}
         self.nodes = []
+        self.pending = bytearray()
+        self.pending_start = 0
+        self.pending_end = 0
 
     def remember(self, path, *, directory=False, identity=None):
         info = path.lstat()
@@ -102,22 +114,48 @@ class TreeSink:
         self.nodes.append((path, inode, directory, identity))
         return inode
 
+    def _flush_pending(self):
+        if not self.pending:
+            return
+        self.handle.seek(self.pending_start)
+        position = 0
+        total = len(self.pending)
+        while position < total:
+            limit = min(total - position, self.window)
+            count = self.handle.write(self.pending[position:position + limit])
+            if type(count) is not int or not 0 < count <= limit:
+                raise ArchiveError('io', 'recovery file made invalid write progress')
+            position += count
+        self.pending.clear()
+        self.pending_start = self.pending_end = 0
+
     def directory(self, name):
         path = self.root / name
         path.mkdir()
         self.remember(path, directory=True)
 
     def file(self, name, identity, size):
+        self._flush_pending()
         path = self.root / name
         self.handle = path.open('xb')
         self.handle.truncate(size)
         self.files[identity] = (path, self.remember(path, identity=identity), size)
 
     def data(self, offset, block):
-        self.handle.seek(offset)
-        self.handle.write(block)
+        if self.pending:
+            if offset != self.pending_end:
+                # A hole (or any non-adjacent declared range): flush before
+                # seeking, never write the bytes in between.
+                self._flush_pending()
+        if not self.pending:
+            self.pending_start = offset
+        self.pending.extend(block)
+        self.pending_end = self.pending_start + len(self.pending)
+        if len(self.pending) >= self.window:
+            self._flush_pending()
 
     def verified_file(self):
+        self._flush_pending()
         self.handle.close()
         self.handle = None
 
@@ -130,6 +168,8 @@ class TreeSink:
         if self.handle is not None:
             self.handle.close()
             self.handle = None
+        self.pending.clear()
+        self.pending_start = self.pending_end = 0
 
     def sync(self, deadline):
         for path, inode, directory, identity in reversed(self.nodes):
@@ -154,7 +194,7 @@ def extract(source, output, limits=Limits(), *, deadline=None, before_publish=No
     with staging(output, replace=False) as (stage, target, parent_fd):
         root = stage / 'tree'
         root.mkdir()
-        sink = TreeSink(root)
+        sink = TreeSink(root, limits.window)
         summary = verify(source, limits, sink_factory=lambda: sink, deadline=deadline)
         sink.sync(deadline)
         require(lookup(target) is None, 'target', 'target appeared before publication')

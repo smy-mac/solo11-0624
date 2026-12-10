@@ -15,6 +15,10 @@ U16 = struct.Struct('<H')
 U32 = struct.Struct('<I')
 MAGIC = b'SEARCHV1'
 DIR, REG, LINK = 1, 2, 3
+# Coalescing keeps at most two window-sized pieces of pending output and never
+# issues a request larger than the caller's window, so a single write stays at
+# 64 KiB and the retained pending bytes stay under 128 KiB.
+PENDING_WINDOWS = 2
 
 
 class ArchiveError(ValueError):
@@ -332,12 +336,65 @@ def manifest_entries(source, limits, deadline):
     return entries
 
 
+class CoalescingWriter:
+    """In-memory write combiner in front of a caller-owned binary writer.
+
+    Bytes are flushed in requests no larger than ``window`` (at most 64 KiB).
+    The retained pending buffer is forced below two windows before a new block
+    is appended, so the extra data held to save write requests never reaches
+    128 KiB and exists as this single private copy; nothing is staged on disk.
+    Positive short writes simply continue with the remaining bytes.
+    """
+
+    def __init__(self, writer, window, deadline):
+        self.writer, self.window, self.deadline = writer, window, deadline
+        self.pending = bytearray()
+
+    def _request(self, block):
+        rest = memoryview(block)
+        while rest:
+            tick(self.deadline)
+            count = self.writer.write(rest[:self.window])
+            require(type(count) is int and 0 < count <= min(len(rest), self.window),
+                    'io', 'writer made invalid progress')
+            rest = rest[count:]
+
+    def _drain(self):
+        if len(self.pending) >= self.window:
+            block = bytes(self.pending[:self.window])
+            del self.pending[:self.window]
+            self._request(block)
+
+    def write(self, block):
+        total = len(block)
+        position = 0
+        cap = self.window * PENDING_WINDOWS
+        while position < total:
+            if len(self.pending) >= self.window:
+                self._drain()
+            take = min(total - position, cap - len(self.pending))
+            self.pending.extend(block[position:position + take])
+            position += take
+        return total
+
+    def flush(self):
+        while self.pending:
+            tick(self.deadline)
+            limit = min(len(self.pending), self.window)
+            block = bytes(self.pending[:limit])
+            del self.pending[:limit]
+            self._request(block)
+
+
 def encode(manifest, source, writer, limits=Limits(), *, deadline=None):
     """Read bounded JSON and payload streams, then write deterministic archive bytes.
 
     The caller owns the writer and must discard partial output after failure.
+    Output bytes are identical to the v1 frozen encoding; adjacent bytes are
+    coalesced in memory before reaching the writer.
     """
     deadline = deadline_for(limits, deadline)
+    output = CoalescingWriter(writer, limits.window, deadline)
     entries = manifest_entries(manifest, limits, deadline)
     c = Catalog(limits)
     plan = []
@@ -400,13 +457,7 @@ def encode(manifest, source, writer, limits=Limits(), *, deadline=None):
             volume.update(block)
         if record is not None:
             record.update(block)
-        rest = memoryview(block)
-        while rest:
-            tick(deadline)
-            limit = min(len(rest), limits.window)
-            count = writer.write(rest[:limit])
-            require(type(count) is int and 0 < count <= limit, 'io', 'writer made invalid progress')
-            rest = rest[count:]
+        output.write(block)
 
     emit(HEADER.pack(MAGIC, 1, 0, len(plan)))
     for prefix, extents, _ in plan:
@@ -424,4 +475,5 @@ def encode(manifest, source, writer, limits=Limits(), *, deadline=None):
     for _, _, index in plan:
         emit(index)
     emit(SEAL.pack(b'SEAL', offset, index_size, volume.digest()), sealed=True)
+    output.flush()
     tick(deadline)
